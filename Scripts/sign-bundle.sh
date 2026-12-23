@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -24,6 +23,19 @@ fi
 
 test -d "$APP"
 command -v "$LDID" >/dev/null 2>&1
+
+# Remove Apple Watch companion app before signing
+echo "========================================"
+echo "REMOVING APPLE WATCH APP"
+echo "========================================"
+
+if [[ -d "$APP/Watch" ]]; then
+  echo "Removing: $APP/Watch"
+  rm -rf "$APP/Watch"
+  echo "SUCCESS: Apple Watch app removed."
+else
+  echo "No Apple Watch app found. Skipping."
+fi
 
 echo "========================================"
 echo "SIGNING DEBUG INFORMATION"
