@@ -7,6 +7,7 @@
 #import <objc/message.h>
 #import <UIKit/UIKit.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <dlfcn.h>
 
 // Background play for free accounts. Selectors are from YouTube Music 9.49.
 
@@ -140,7 +141,31 @@ static IMP OriginalSetNowPlayingInfo;
 static NSDictionary *YTMACEHeldNowPlaying;
 static BOOL YTMACEAppActive;
 
+// Tapping Now Playing on the lock screen or in the Dynamic Island opens the
+// app MediaRemote has as its parent. On sideloaded installs that isn't the
+// installed app, so nothing opens. Point it at the bundle ID on disk.
+static void YTMACEFixNowPlayingParent(void) {
+    static NSString *installed;
+    static void *(*getOrigin)(void);
+    static void (*setParent)(void *, CFStringRef);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *plist = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Info.plist"];
+        installed = [[NSDictionary dictionaryWithContentsOfFile:plist][@"CFBundleIdentifier"] copy];
+        void *handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY);
+        if (handle != NULL) {
+            getOrigin = (void *(*)(void))dlsym(handle, "MRMediaRemoteGetLocalOrigin");
+            setParent = (void (*)(void *, CFStringRef))dlsym(handle, "MRMediaRemoteSetParentApplication");
+        }
+        YTMACEDebugLog(@"island", @"now playing parent=%@ api=%d/%d", installed, getOrigin != NULL, setParent != NULL);
+    });
+    if (installed.length == 0 || getOrigin == NULL || setParent == NULL) return;
+    void *origin = getOrigin();
+    if (origin != NULL) setParent(origin, (__bridge CFStringRef)installed);
+}
+
 static void YTMACESetNowPlaying(id center, SEL selector, NSDictionary *info) {
+    if (info != nil) dispatch_async(dispatch_get_main_queue(), ^{ YTMACEFixNowPlayingParent(); });
     if (YTMACEAppActive && YTMACEMusicBackground()) {
         @synchronized ([MPNowPlayingInfoCenter class]) {
             YTMACEHeldNowPlaying = [info copy];
@@ -161,6 +186,7 @@ static void YTMACEReleaseNowPlaying(void) {
     if (info == nil || OriginalSetNowPlayingInfo == NULL) return;
     ((void (*)(id, SEL, NSDictionary *))OriginalSetNowPlayingInfo)(
         [MPNowPlayingInfoCenter defaultCenter], @selector(setNowPlayingInfo:), info);
+    YTMACEFixNowPlayingParent();
 }
 
 static void YTMACEInstallNowPlayingHold(void) {
@@ -183,8 +209,22 @@ static void YTMACEInstallNowPlayingHold(void) {
     }];
 }
 
+// 8.x builds have no playlistLoopStatus: argument.
+typedef id (*YTMACEPlayerStatusInitOld)(id, SEL, BOOL, BOOL, BOOL, int, BOOL, BOOL, id, id, id, BOOL, BOOL);
+static IMP OriginalPlayerStatusInitOld;
+static id YTMACEPlayerStatusInitOldHook(id self, SEL _cmd, BOOL external, BOOL background, BOOL inlineActive,
+                                        int layout, BOOL audioOnly, BOOL embargo, id embargoToken, id clipID,
+                                        id linkState, BOOL muted, BOOL pip) {
+    if (YTMACEMusicBackground()) background = YES;
+    return ((YTMACEPlayerStatusInitOld)OriginalPlayerStatusInitOld)(self, _cmd, external, background, inlineActive,
+        layout, audioOnly, embargo, embargoToken, clipID, linkState, muted, pip);
+}
+
 void YTMACEInstallMusicPlaybackHooks(void) {
     YTMACEInstallNowPlayingHold();
+    YTMACEInstallInstanceHook(@"YTPlayerStatus",
+        @"initWithExternalPlayback:backgroundPlayback:inlinePlaybackActive:layout:userAudioOnlyModeActive:embargoActive:embargoStatusToken:clipID:accountLinkState:muted:pictureInPicture:",
+        (IMP)YTMACEPlayerStatusInitOldHook, &OriginalPlayerStatusInitOld);
     struct { NSString *cls; NSString *sel; IMP imp; IMP *orig; } hooks[] = {
         {@"YTIPlayabilityStatus", @"isPlayableInBackground", (IMP)YTMACEStatusPlayable, &OriginalStatusPlayable},
         {@"YTIPlayabilityStatus", @"backgroundUpsell", (IMP)YTMACEStatusBackgroundUpsell, &OriginalStatusBackgroundUpsell},
